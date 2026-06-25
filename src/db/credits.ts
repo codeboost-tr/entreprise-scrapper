@@ -139,3 +139,32 @@ export async function adminGrant(
   }
 }
 
+export async function handlePolarOrderPaid(userId: string, amount: number, polarOrderId: string): Promise<void> {
+  await db.transaction(async (tx) => {
+    const existingTx = await tx
+      .select({ id: creditTransactions.id })
+      .from(creditTransactions)
+      .where(eq(creditTransactions.polarOrderId, polarOrderId))
+      .limit(1);
+
+    if (existingTx.length > 0) {
+      console.log(`[billing] Order ${polarOrderId} déjà traitée.`);
+      return;
+    }
+
+    await tx
+      .insert(credits)
+      .values({ userId, balance: amount })
+      .onConflictDoUpdate({
+        target: credits.userId,
+        set: { balance: sql`${credits.balance} + ${amount}` },
+      });
+
+    await tx.insert(creditTransactions).values({
+      userId,
+      type: "purchase",
+      amount,
+      polarOrderId,
+    });
+  });
+}

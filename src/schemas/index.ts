@@ -7,7 +7,7 @@ export {
   type ResultsQuery,
   type ExportQuery,
 } from "./filters.schema.js";
-export { polarWebhookSchema, type PolarWebhook } from "./billing.schema.js";
+export { polarWebhookSchema, polarCheckoutSchema, type PolarWebhook, type PolarCheckout } from "./billing.schema.js";
 export {
   adminCreditBodySchema,
   adminUsersQuerySchema,

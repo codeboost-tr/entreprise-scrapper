@@ -11,7 +11,7 @@ import { auth } from "./auth.js";
 import { requireAuth, dashboardGuard, alreadyAuthGuard, adminDashboardGuard, requireAdminAuth } from "./middleware/auth.js";
 import { validateBody, validateQuery, getValidatedQuery } from "./middleware/validate.js";
 import { getStats, streamAll, getPaginated, getFilterOptions, getPhoneDuplicates, cleanPhoneDuplicates, getNameDuplicates, cleanNameDuplicates, getExcludedCount, ResultFilters } from "./db/scraped.js";
-import { getBalance, getRecentTransactions, adminGrant, InsufficientCreditsError } from "./db/credits.js";
+import { getBalance, getRecentTransactions, adminGrant, InsufficientCreditsError, handlePolarOrderPaid } from "./db/credits.js";
 import { listUsers, getUserDetail } from "./db/admin.js";
 import { listActiveProfessions, getProfessionById } from "./db/professions.js";
 import { sql } from "drizzle-orm";
@@ -24,12 +24,17 @@ import {
   exportQuerySchema,
   adminCreditBodySchema,
   adminUsersQuerySchema,
+  polarCheckoutSchema,
   type ScrapeBody,
   type ResultsQuery,
   type ExportQuery,
   type AdminCreditBody,
   type AdminUsersQuery,
+  type PolarCheckout,
 } from "./schemas/index.js";
+
+import { Polar } from "@polar-sh/sdk";
+import { validateEvent, WebhookVerificationError } from "@polar-sh/sdk/webhooks";
 
 const asyncHandler =
   (fn: (req: Request, res: Response) => Promise<unknown>): RequestHandler =>
@@ -76,7 +81,11 @@ let cleanupTimer: ReturnType<typeof setInterval> | null = null;
 // Better Auth doit lire le body brut — monté AVANT express.json()
 app.all("/api/auth/*", toNodeHandler(auth));
 
-app.use(express.json());
+app.use(express.json({
+  verify: (req, _res, buf) => {
+    (req as any).rawBody = buf;
+  }
+}));
 
 app.get("/", dashboardGuard);
 app.get("/index.html", dashboardGuard);
@@ -95,6 +104,72 @@ app.get("/admin", adminDashboardGuard, (_req, res) => {
 app.get("/billing", dashboardGuard, (_req, res) => {
   res.sendFile(path.join(__dirname, "views", "billing.html"));
 });
+
+app.get("/billing/success", dashboardGuard, (_req, res) => {
+  res.send("<h1>Paiement réussi</h1><p>Vos crédits ont été ajoutés.</p><a href='/billing'>Retour</a>");
+});
+
+app.post("/api/billing/checkout", requireAuth, validateBody(polarCheckoutSchema), asyncHandler(async (req, res) => {
+  const { productId } = req.body as PolarCheckout;
+  const productConfigs: Record<string, { envId: string | undefined, credits: number }> = {
+    starter: { envId: process.env.POLAR_PRODUCT_STARTER, credits: 500 },
+    pro: { envId: process.env.POLAR_PRODUCT_PRO, credits: 2000 },
+    business: { envId: process.env.POLAR_PRODUCT_BUSINESS, credits: 10000 },
+  };
+
+  const config = productConfigs[productId];
+  if (!config || !config.envId) {
+    res.status(400).json({ error: "Produit non configuré" });
+    return;
+  }
+
+  const polar = new Polar({ accessToken: process.env.POLAR_API_KEY });
+  const checkout = await polar.checkouts.create({
+    products: [config.envId],
+    successUrl: `${process.env.BETTER_AUTH_URL}/billing/success`,
+    metadata: {
+      user_id: req.user!.id,
+      credits_amount: config.credits.toString(),
+    }
+  });
+
+  res.json({ checkoutUrl: checkout.url });
+}));
+
+app.post("/api/billing/polar-webhook", asyncHandler(async (req, res) => {
+  const rawBody = (req as any).rawBody?.toString("utf8");
+  const webhookSecret = process.env.POLAR_WEBHOOK_SECRET;
+
+  if (!rawBody || !webhookSecret) {
+    res.status(400).send("Webhook Secret or Body missing");
+    return;
+  }
+
+  let event;
+  try {
+    event = validateEvent(rawBody, req.headers as Record<string, string>, webhookSecret);
+  } catch (err) {
+    if (err instanceof WebhookVerificationError) {
+      res.status(401).send("Invalid signature");
+      return;
+    }
+    throw err;
+  }
+
+  if (event.type === "order.paid") {
+    const order = event.data as any;
+    const userId = order.metadata?.user_id as string;
+    const creditsStr = order.metadata?.credits_amount as string;
+    const creditsAmount = parseInt(creditsStr, 10);
+    const polarOrderId = order.id;
+
+    if (userId && !isNaN(creditsAmount) && polarOrderId) {
+      await handlePolarOrderPaid(userId, creditsAmount, polarOrderId);
+    }
+  }
+
+  res.json({ received: true });
+}));
 
 app.use(express.static(path.join(__dirname, "public")));
 

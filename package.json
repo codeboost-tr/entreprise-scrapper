@@ -16,6 +16,7 @@
     "db:setup": "npm run db:migrate && npm run db:seed"
   },
   "dependencies": {
+    "@polar-sh/sdk": "^0.48.1",
     "better-auth": "^1.2",
     "dotenv": "^16",
     "drizzle-orm": "^0.45",
